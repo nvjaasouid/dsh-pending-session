@@ -1,6 +1,6 @@
 {
   "name": "dsh-pending-session",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "待执行（Pending Session）：把带草稿的新会话留在侧边栏，点进继续编辑，发送即转正为普通对话。草稿文本与附件本地持久化，重启不丢。",
   "type": "module",
   "main": "index.js",
@@ -51,7 +51,7 @@
     "node": ">=22"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh": "0.2.0-rc.2"
+    "@deepseek-ai/dsh": ">=0.2.0-rc.2"
   },
   "dsh": {
     "client": {
