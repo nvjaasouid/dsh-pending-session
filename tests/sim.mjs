@@ -216,7 +216,6 @@ const sessions = {
     getSnapshot: () => {
       const held = simRetain.counts.get(id) || 0;
       simRetain.reads += 1;
-      if (held > 0) simRetain.counts.set(id, held - 1);
       return { referenceCount: held, retainedBy: held > 0 ? { mainView: held } : {} };
     },
   }),
@@ -1049,10 +1048,10 @@ const m8bPrep = m8bLogs.filter((e) => e.op === 'delete-prep' && e.id === M8B).po
 assert(m8bPrep !== undefined && m8bPrep.left === false, 'M-e：startSession 发起即返回但没切走 → 判为「未切走」（left:false）');
 assert(m8bLogs.some((e) => e.op === 'keep-row' && e.id === M8B), 'M-e：未切走的删除不把该行记进 removedIds（journal keep-row）');
 
-// M-e：uiWorkspace.startSession 真实语义是「发起即返回、RPC 异步完成」（宿主繁忙时
-// 要过一会儿新主会话才就位）。假时钟把切走安排到 1.2s 之后 —— 插件必须等新主会话
-// 就位再收工，而不是一次读完就判「没切走」（旧实现的 1.5s 窗口 + 同步 setTimeout 桩
-// 恰好把这条时序掩盖掉了）。
+// M-e：删的是当前主会话时，先切到同工作区的另一个已有会话（openSession，不新建）。
+// openSession 与 startSession 一样是「发起即返回、RPC 异步完成」——宿主忙完才切走。
+// 插件必须等「新主会话就位」再把被删会话那一行从投影摘掉（left:true），而不是把
+// 调用返回当成切走成功。
 const ME = await sessions.create({ workspaceId: 'w1' });
 rows[ME].cwd = 'C:/ws'; rows[ME].blank = true; rows[ME].updatedAt = Date.now();
 mainId = ME; publishList();
@@ -1064,40 +1063,23 @@ lastSandbox.fetch = async (url, init) => {
   return { ok: true, status: 200, json: async () => ({ results: [{ id: JSON.parse(init.body).ids[0], status: 'ok' }], freedBytes: 1 }) };
 };
 let meLeaveCalls = 0;
-let meSwitchArmed = false;
+let meOpenTarget = null;
 ctx.get = (n) => (n === 'uiWorkspace' ? {
-  startSession: () => {
+  openSession: (target) => {
     meLeaveCalls += 1;
-    // 真实的 startSession 就是「发起即返回」：宿主忙完才切走。这里把落地挂钩到
-    // 「插件已经轮询过引用计数」，模拟「切走比第一次判定晚一步完成」
-    meSwitchArmed = true;
+    meOpenTarget = target;
+    // 真实的 openSession 就是「发起即返回」：宿主忙完才切走。把落地挂到稍后执行，
+    // 模拟「切走比第一次判定晚一步完成」。
+    later(0, () => { mainId = C; publishList(); });
   },
 } : ctxGet(n));
-const meRetainInfo = sessions.retainInfo;
-sessions.retainInfo = (id) => {
-  const inner = meRetainInfo(id);
-  return {
-    getSnapshot: () => {
-      const snap = inner.getSnapshot();
-      if (meSwitchArmed && id === ME && simRetain.reads >= 5) {
-        meSwitchArmed = false;
-        later(0, () => { mainId = C; publishList(); }); // 异步 RPC 落地
-      }
-      return snap;
-    },
-  };
-};
-simRetain.counts.delete(ME);
-simRetain.reads = 0;
 const outcomeME = await commitDelete(ME);
 ctx.get = ctxGet;
-sessions.retainInfo = meRetainInfo;
 await new Promise((r) => setTimeout(r, 30));
-assert(meLeaveCalls === 1, 'M-e：删除前确实发起了切走');
-assert(outcomeME !== undefined && outcomeME.deleted === true, 'M-e：切走稍晚完成也不误报 held（不是假拒绝）');
-// 旧实现第一轮读到 count=0 就收工（reads=1）；新实现要等新主会话就位，会一直轮询到它落地
-assert(simRetain.reads >= 5, 'M-e：等到新主会话就位才收工（不是读一次就走）');
-assert(sessions.list.getSnapshot().ids.indexOf(ME) === -1, 'M-e：真切走之后，被删会话的行立刻从投影消失');
+assert(meLeaveCalls === 1, 'M-e：删除前确实发起了切走（openSession）');
+assert(meOpenTarget !== undefined && meOpenTarget !== ME, 'M-e：切走目标是另一个已有会话，不新建（openSession 而非 startSession）');
+assert(outcomeME !== undefined && outcomeME.deleted === true, 'M-e：切走稍晚完成也仍然删掉（不因切走未落地而拒绝）');
+assert(sessions.list.getSnapshot().ids.indexOf(ME) === -1, 'M-e：等新主会话就位后，被删会话的行立刻从投影消失');
 assert(registryEntries()[ME] === undefined, 'M-e：条目同时清理干净');
 
 // M-b：宿主回显的 id 拼写可能与调用方传入的不同（裸 uuid ↔ session-<uuid>）。
@@ -1270,14 +1252,16 @@ assert(attachedUrls.every((u) => u.includes('dsh-pending-session/delete')), 'M6�
 assert(outcomeS !== undefined && outcomeS.deleted === false, '被宿主拒绝时如实返回失败（不谎报成功）');
 assert(registryEntries()[S] !== undefined, '被拒时条目保留（不会出现会话还在但条目消失）');
 
-// 本地引用未归零（如主会话的 mainView 持有）：先等它归零再删，而不是硬删被拒
+// P0-⑤：本地引用计数（retainInfo）不再作为删除闸门 —— 点开过的会话在 DSH 里会长期
+// 持有引用，拿它当闸门会让用户永远删不掉会话。删除只由 row.running 与宿主端点的
+// running 判定把关；引用计数再高也照样删除。
 const R = await sessions.create({ workspaceId: 'w1' });
 rows[R].cwd = 'C:/ws'; rows[R].blank = true; rows[R].updatedAt = Date.now();
 mainId = R; publishList();
 shellFor(R).state.set({ draft: '被持有的草稿', attachmentIds: [] });
 mainId = C; publishList();
 assert(registryEntries()[R] !== undefined, 'R 生成待执行条目');
-simRetain.counts.set(R, 3); // 模拟仍被本地持有
+simRetain.counts.set(R, 3); // 模拟仍被本地持有（旧闸门会因此拒删）
 simRetain.reads = 0;
 let deleteCallsR = 0;
 lastSandbox.fetch = async () => {
@@ -1286,30 +1270,28 @@ lastSandbox.fetch = async () => {
 };
 const outcomeR = await commitDelete(R);
 await new Promise((r) => setTimeout(r, 30));
-assert(simRetain.reads >= 2, '删除前会轮询本地引用计数');
-assert(outcomeR !== undefined && outcomeR.deleted === true, '引用归零后删除成功');
+assert(simRetain.reads === 0, 'P0-⑤：删除前不再读取本地引用计数');
+assert(outcomeR !== undefined && outcomeR.deleted === true, 'P0-⑤：引用计数 >0 也照样删除（不以 retainInfo 为闸门）');
 assert(deleteCallsR === 1 && registryEntries()[R] === undefined, '只删一次并清理条目');
 
-// P0-⑤：宿主仍持有（引用计数不归零）→ 一个字节都不许删，如实报「仍被持有」
+// P0-⑤：宿主端点的 running 判定仍是第二道闸门（不是 retainInfo）。模拟宿主返回
+// running 拒绝 → 客户端如实报 running、条目保留，而不是拿引用计数当闸门。
 const H = await sessions.create({ workspaceId: 'w1' });
 rows[H].cwd = 'C:/ws'; rows[H].blank = true; rows[H].updatedAt = Date.now();
 mainId = H; publishList();
-shellFor(H).state.set({ draft: '一直被持有的草稿', attachmentIds: [] });
+shellFor(H).state.set({ draft: '运行中被拒的草稿', attachmentIds: [] });
 mainId = C; publishList();
 assert(registryEntries()[H] !== undefined, 'H 生成待执行条目');
-simRetain.counts.set(H, 999); // 模拟宿主一直持有（重启前都不会释放）
-simRetain.reads = 0;
 let deleteCallsH = 0;
 lastSandbox.fetch = async () => {
   deleteCallsH += 1;
-  return { ok: true, status: 200, json: async () => ({ results: [{ id: H, status: 'ok' }], freedBytes: 1 }) };
+  return { ok: true, status: 200, json: async () => ({ results: [{ id: H, status: 'skipped', reason: 'running' }], freedBytes: 0 }) };
 };
 const outcomeH = await commitDelete(H);
 await new Promise((r) => setTimeout(r, 30));
-assert(simRetain.reads >= 2, '删除前轮询本地引用计数（held 判定用）');
-assert(deleteCallsH === 0, '宿主仍持有时一个删除请求都不发（不碰文件）');
-assert(outcomeH !== undefined && outcomeH.deleted === false && outcomeH.reason === 'held', 'held 时不删，返回 held 让确认框提示重启');
-assert(registryEntries()[H] !== undefined, 'held 时条目保留（不会出现会话还在但条目消失）');
+assert(deleteCallsH === 1, 'P0-⑤：引用计数不影响删除，请求照发到宿主端点');
+assert(outcomeH !== undefined && outcomeH.deleted === false && outcomeH.reason === 'running', 'P0-⑤：宿主 running 拒绝时如实返回 running');
+assert(registryEntries()[H] !== undefined, 'P0-⑤：running 被拒时条目保留（不会出现会话还在但条目消失）');
 simRetain.counts.delete(H);
 
 // M4：关键读取（hostBlank）首次失败必须告警一次，带 BUILD 版本号；重复失败不刷屏

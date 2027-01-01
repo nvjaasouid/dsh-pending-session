@@ -82,18 +82,16 @@ window.__ModuleLoader__.load({
 		var MAX_ATTACHMENT_BYTES = 64 * 1024 * 1024; // 单附件上限 64MB（超限只留占位项，见 draftManifest）
 		var DEBOUNCE_MS = 400;
 		var SWEEP_MS = 2000;
-		/** 正式删除前轮询本地引用归零的最大次数（切走主会话后通常在数百毫秒内释放）。 */
+		/** 删除当前主会话后，等「新主会话就位」的最大轮询次数（切走后通常在数百毫秒内就位）。 */
 		var DELETE_ATTEMPTS = 20;
-		/** 正式删除前要求本地引用归零的等待窗口：约 5s 内轮询（拿不到释放就不删）。
-		 *  窗口必须容得下「切走主会话」的异步 RPC —— uiWorkspace.startSession 是
-		 *  发起即返回，宿主繁忙时 1.5s 内新主会话还没就位，会误报「仍被进程持有」。 */
+		/** 删除当前主会话后，等「新主会话就位」的等待窗口：约 5s 内轮询。
+		 *  uiWorkspace.openSession/startSession 是发起即返回、RPC 异步完成，宿主繁忙时
+		 *  新主会话要过一会儿才就位；等不到只影响「能否把该行从投影摘掉」，不阻断删除。 */
 		var DELETE_RELEASE_WINDOW_MS = 5000;
 		/** 普通会话被宿主报 not-found 时的原因码（交给确认框显示，不谎报成功）。 */
 		var NO_STORAGE_REASON = "no-storage";
 		/** 宿主删除端点不可用时退回原生归档的原因码：归档 ≠ 删除，绝不谎报成功。 */
 		var ARCHIVE_REASON = "archive";
-		/** 这些原因码原样交给确认框：追加引用来源会把它弄花，文案就走错分支。 */
-		var VERBATIM_REASONS = [NO_STORAGE_REASON, ARCHIVE_REASON, "archive-error", "missing-seam", "disposed", "running", "not-owner"];
 
 		// ---------------------------------------------------------------- 词典
 		var zh = {
@@ -1154,34 +1152,6 @@ window.__ModuleLoader__.load({
 				});
 			}
 			/**
-			 * 读某个会话当前被谁持有（客户端本地引用计数，纯读、无副作用）。
-			 * 宿主只在本地引用归零后才会释放该会话，所以删除前要等它归零。
-			 */
-			function retainSources(sessionId) {
-				try {
-					var info = sessions.retainInfo(sessionId).getSnapshot();
-					var by = info !== undefined && info !== null && info.retainedBy ? info.retainedBy : {};
-					var parts = [];
-					for (var key in by) {
-						if (by[key] > 0) parts.push(key + "×" + by[key]);
-					}
-					return {
-						count: info !== undefined && info !== null && typeof info.referenceCount === "number" ? info.referenceCount : 0,
-						text: parts.join(",")
-					};
-				} catch (error) {
-					// 读不到引用计数：删除前的「宿主已释放」硬闸门失效，必须吭声
-					warnOnce("retainInfo", "会话引用计数读取失败：删除前的宿主释放判定不可用", error);
-					return { count: 0, text: "" };
-				}
-			}
-			/** 等本地引用归零（例如切走主会话后 ui-workspace 会释放 mainView 持有）。 */
-			function waitRelease(sessionId, attempts) {
-				var state = retainSources(sessionId);
-				if (state.count === 0 || attempts <= 0 || disposed) return Promise.resolve(state);
-				return wait(250).then(function () { return waitRelease(sessionId, attempts - 1); });
-			}
-			/**
 			 * 该会话是否还占着主视图（主会话行）。
 			 * 删除「当前正在看的会话」时用来判断「先切走」是否真的生效。
 			 */
@@ -1193,24 +1163,44 @@ window.__ModuleLoader__.load({
 				}
 			}
 			/**
-			 * 硬性要求宿主已释放：约 5s 窗口内轮询本地引用计数（纯读，最多 DELETE_ATTEMPTS
-			 * 次），计数没归零就把最后一次读数交回调用方 —— 调用方据此放弃删除。
-			 * waitLeave 为真（删的是主会话）时还要等「新主会话就位」：uiWorkspace.startSession
-			 * 是发起即返回、RPC 异步完成的，只看调用没抛错会把没切走当成切走了（假成功 →
-			 * 投影藏掉用户还在看的那一行）。返回最后一次读数，附 left（是否已不再被主视图持有）。
+			 * 删除当前主会话时，找同工作区里另一个可切换过去的会话（优先非空白）。
+			 * 找不到返回 undefined，调用方回退到 startSession（新建）或干脆不切走。
 			 */
-			function waitForRelease(sessionId, waitLeave) {
+			function pickSwitchTarget(exceptId, workspaceId) {
+				try {
+					var snap = rawSnapshot();
+					var ids = snap.ids || [];
+					var fallback;
+					for (var i = 0; i < ids.length; i++) {
+						var id = ids[i];
+						if (id === exceptId) continue;
+						var row = snap.byId[id];
+						if (row === undefined) continue;
+						if (workspaceId !== undefined && workspaceIdOf(id) !== workspaceId) continue;
+						if (row.blank !== true) return id;
+						if (fallback === undefined) fallback = id;
+					}
+					return fallback;
+				} catch (_e) {
+					return undefined;
+				}
+			}
+			/**
+			 * 删除当前主会话时，等「新主会话就位」：uiWorkspace.openSession/startSession
+			 * 是发起即返回、RPC 异步完成的，只看调用没抛错会把没切走当成切走了（假成功 →
+			 * 投影藏掉用户还在看的那一行）。约 5s 窗口内轮询，最多 DELETE_ATTEMPTS 次；
+			 * 等不到不阻断删除，只返回 left=false（这一行就留给宿主自己收敛）。
+			 */
+			function waitLeaveMain(sessionId, waitLeave) {
+				if (!waitLeave || !mainStillHere(sessionId)) {
+					return Promise.resolve({ left: true });
+				}
 				var deadline = Date.now() + DELETE_RELEASE_WINDOW_MS;
 				var poll = function (attempts) {
-					return waitRelease(sessionId, 1).then(function (state) {
-						var left = !waitLeave || !mainStillHere(sessionId);
-						// 引用归零 + 已切走才算等到；次数/时间任一用尽就收手，把现状交回调用方
-						if ((state.count === 0 && left) || attempts <= 0 || disposed || Date.now() >= deadline) {
-							state.left = left;
-							return state;
-						}
-						return wait(250).then(function () { return poll(attempts - 1); });
-					});
+					if (!mainStillHere(sessionId) || attempts <= 0 || disposed || Date.now() >= deadline) {
+						return Promise.resolve({ left: !mainStillHere(sessionId) });
+					}
+					return wait(250).then(function () { return poll(attempts - 1); });
 				};
 				return poll(DELETE_ATTEMPTS);
 			}
@@ -1218,12 +1208,14 @@ window.__ModuleLoader__.load({
 			 * 血泪教训（用户实测 A/B 得出）：绝不要为了「让宿主释放会话」而调用
 			 * sessions.using/retain。它会把会话在宿主上物化（打开），而释放并不会
 			 * 让宿主关闭它 —— 该会话从此永久 attached，之后连删除都会一直失败。
-			 * 删除路径只允许只读操作：retainInfo 读引用。
+			 * 删除路径只做只读观察与数据层清理，不自己 retain 任何会话。
 			 */
 			/**
-			 * 删除一个会话（普通对话或待执行条目都适用）：先切走主会话并确认宿主已
-			 * 释放（本地引用归零），再物理删除（我们自己的端点，失败则回退归档），
-			 * 最后做本地清理。宿主仍持有时宁可不删，也不动文件。
+			 * 删除一个会话（普通对话或待执行条目都适用）：删的是当前主会话时先切到
+			 * 同工作区的另一个已有会话（尽量不新建），再物理删除（我们自己的端点，
+			 * 失败则回退归档），最后做本地清理。运行中的会话由 row.running 与宿主
+			 * 端点的 running 判定共同把关，不以本地引用计数作为删除闸门 —— 点开过的
+			 * 会话在 DSH 里会长期持有引用，把它当闸门会让用户永远删不掉会话。
 			 * 非所有者标签页（另一个 dsh 窗口在管待执行）一律拒绝，不动宿主。
 			 */
 			function performDelete(sessionId) {
@@ -1244,23 +1236,35 @@ window.__ModuleLoader__.load({
 				var workspaceId = (entry !== undefined && entry.workspaceId) || workspaceIdOf(sessionId);
 				var uiWorkspace = ctx.get("uiWorkspace");
 				var leaveOk = false; // 「先切走」是否真的执行到位（见下）
-				// 不能只看 startSession 没抛错 —— 它是
-				// 「发起即返回、RPC 异步完成」，宿主繁忙时那一刻主会话还没换。真正的判据是
-				// 「新主会话已就位」（waitForRelease 的 waitLeave），没就位就不能把当前
-				// 会话那一行从投影里藏掉。
-				var leaveFirst = wasMain && uiWorkspace && typeof uiWorkspace.startSession === "function"
+				// 删的是当前主会话时，先切到同工作区的另一个已有会话（openSession，不新建）；
+				// 只有工作区里没有别的会话可切时才回退 startSession。不能只看调用没抛错 ——
+				// 它是「发起即返回、RPC 异步完成」，宿主繁忙时那一刻主会话还没换。真正的
+				// 判据是「新主会话已就位」（waitLeaveMain），没就位就不能把当前会话那一行
+				// 从投影里藏掉。
+				var leaveFirst = wasMain && uiWorkspace
 					? Promise.resolve().then(function () {
+						var target = pickSwitchTarget(sessionId, workspaceId);
+						if (target === undefined) {
+							if (typeof uiWorkspace.startSession !== "function") return undefined;
+							try {
+								return uiWorkspace.startSession(workspaceId);
+							} catch (error) {
+								warnOnce("startSession", "删除前切走主会话失败：删除后不隐藏该行", error);
+								return undefined;
+							}
+						}
+						if (typeof uiWorkspace.openSession !== "function") return undefined;
 						try {
-							return uiWorkspace.startSession(workspaceId);
+							return uiWorkspace.openSession(target);
 						} catch (error) {
-							warnOnce("startSession", "删除前切走主会话失败：删除后不隐藏该行", error);
+							warnOnce("openSession", "删除前切走主会话失败：删除后不隐藏该行", error);
 							return undefined;
 						}
 					}).then(function (started) {
 						// 返回 promise 就等它落地（落地 ≠ 已就位，就位仍以主会话 id 为准）
 						if (started !== null && typeof started === "object" && typeof started.then === "function") {
 							return Promise.resolve(started).catch(function (error) {
-								warnOnce("startSession:async", "删除前切走主会话的异步调用失败：删除后不隐藏该行", error);
+								warnOnce("leaveSession:async", "删除前切走主会话的异步调用失败：删除后不隐藏该行", error);
 								return undefined;
 							});
 						}
@@ -1268,25 +1272,15 @@ window.__ModuleLoader__.load({
 					})
 					: Promise.resolve();
 				return leaveFirst.then(function () {
-					// 硬闸门：宿主还持有该会话（本地引用计数未归零）就绝不碰文件；
-					// 同时等到「新主会话就位」或被证明等不到
-					return waitForRelease(sessionId, wasMain);
-				}).then(function (held) {
-					leaveOk = !wasMain || held.left === true;
-					journalPush({ op: "delete-prep", id: sessionId, held: held.text, count: held.count, left: leaveOk });
-					if (held.count > 0) {
-						return { deleted: false, reason: "held", held: held.text };
-					}
+					// 只等「新主会话就位」来决定能否把该行从投影摘掉；等不到不阻断删除。
+					// 运行中的会话由 row.running 与宿主端点的 running 判定共同把关。
+					return waitLeaveMain(sessionId, wasMain);
+				}).then(function (left) {
+					leaveOk = !wasMain || left.left === true;
+					journalPush({ op: "delete-prep", id: sessionId, left: leaveOk });
 					// 等待期间插件被卸载/HMR：不再向宿主发任何请求
 					if (disposed) return { deleted: false, reason: "disposed" };
-					return disposeSession(sessionId, "manual").then(function (outcome) {
-						if (outcome !== undefined && outcome.deleted === false && VERBATIM_REASONS.indexOf(String(outcome.reason)) === -1) {
-							// 只有「宿主仍持有」这类原因才追加引用来源；no-storage / archive /
-							// disposed 是另一回事（追加会把原因码弄花，确认框就显示错文案）
-							outcome.reason = (outcome.reason || "unknown") + " / held: " + (held.text === "" ? "none" : held.text);
-						}
-						return outcome;
-					});
+					return disposeSession(sessionId, "manual");
 				}).then(function (outcome) {
 					if (outcome !== undefined && outcome.deleted === false) {
 						// 宿主仍持有（例如会话正在运行）：保留条目，并把原因交给确认框显示
